@@ -6888,13 +6888,18 @@ def rocm_clang(root: Path) -> Path:
     return root / "llvm" / "bin" / ("clang++.exe" if WIN else "clang++")
 
 
-def hip_host_compiler_defs(root: Path) -> list:
+def hip_host_compiler_defs(root: Path, linux: bool = False) -> list:
     """On Windows ROCm's clang compiles the host code too, against MSVC's headers and linker (tools/hip/
     build_windows.bat): CMake refuses to mix cl.exe with Clang for HIP.  Linux builds keep the default host
-    compiler, as before."""
-    if not WIN:
+    compiler, as before - unless a caller passes `linux` (Muse-Glimmer): its host files include <hip/hip_bf16.h>,
+    and ROCm 7.0's amd_hip_bf16.h needs clang's `ext_vector_type` on that typedef - GCC ignores the unknown
+    attribute, the pair stays 2 bytes and the struct's static_assert stops the compile (the hand-built HIP engines
+    in docs/AMD_HIP.md use the same host compiler: -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++)."""
+    if not WIN and not linux:
         return []
     clang = rocm_clang(root)
+    if not WIN and not clang.exists():                 # a distro ROCm with no rocm-llvm: keep the default rather than configure on air
+        return []
     return [f"-DCMAKE_C_COMPILER={clang.parent / clang.name.replace('++', '')}",
             f"-DCMAKE_CXX_COMPILER={clang}"]
 
@@ -11599,7 +11604,7 @@ def glimmer_local_defs(gpu: dict, hip: bool, cuda_tk, yes: bool, sycl: bool) -> 
                      f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                      "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                      f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
-                     *hip_host_compiler_defs(root)]
+                     *hip_host_compiler_defs(root, linux=True)]   # clang hosts the hip_bf16.h includes (see hip_host_compiler_defs)
             lib_dirs = [str(d) for d in dirs]
         return forward_slash_defs(defs), lib_dirs
     if sys.platform == "darwin":
@@ -11626,13 +11631,11 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     out_dir = home() / f"engine-{shape}"
     out_dir.mkdir(parents=True, exist_ok=True)
     build_dir = src / f"build-{shape}"
-    cmake = shutil.which("cmake")
-    if not cmake:
-        fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build to download a prebuilt engine")
-    ninja = shutil.which("ninja")
-    cfg_cmd = [cmake, "-S", str(configure_src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
-    if ninja:
-        cfg_cmd += ["-G", "Ninja"]
+    cmake, ninja = ensure_build_tools()     # #3822: pip puts cmake/ninja in the venv's bin; setup runs .venv/bin/python without
+    # activating it, so shutil.which (PATH only) would not see them and --build would stop here
+    fresh_if_other_generator(build_dir)     # a hand-built folder of the other generator reconfigures instead of refusing (as in cmake_build)
+    cfg_cmd = [cmake, "-S", str(configure_src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
+               "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
     lib_dirs: list = []
     if shape == shape_engine.HY4_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
