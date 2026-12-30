@@ -11561,15 +11561,67 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
                                *toolkit_root_defs(nvcc)])
 
 
-def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
-    Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
+def shape_builds_locally(shape: str) -> bool:
+    """Shapes `--build` compiles from this checkout instead of fetching a ready-made component (#6588). Muse-Glimmer is one of them."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    return shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.GLIMMER_SHAPE)
+
+
+def glimmer_local_defs(gpu: dict, hip: bool, cuda_tk, yes: bool, sycl: bool) -> tuple[list, list]:
+    """CMake definitions for a local `strata-glimmer`, and library folders for its run config.
+
+    Configures the standalone tree `engine/src/glimmer` (CUDA, HIP, SYCL and Metal). The parent switch
+    `-DSTRATA_BUILD_GLIMMER` refuses every backend except NVIDIA CUDA, so `--build` does not use it.
+    """
+    if sycl:
+        cxx = "icx" if WIN else "icpx"
+        if not shutil.which("icx") or not shutil.which(cxx):
+            fail("the Intel oneAPI C++ compiler is required to compile Muse-Glimmer with --build",
+                 "install the Intel oneAPI DPC++ compiler (icx and icpx), or run without --build to download the ready-made engine")
+        return (["-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_SYCL=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_ENABLE_HIP=OFF",
+                 "-DCMAKE_C_COMPILER=icx", f"-DCMAKE_CXX_COMPILER={cxx}", "-DSTRATA_SYCL_AOT=spir64,bmg-g31,bmg-g21"], [])
+    if hip:
+        raw = gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else [])
+        archs = [str(a) for a in raw if a]
+        defs = ["-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        lib_dirs: list = []
+        if archs:
+            # The same ROCm the AMD engine compile uses (system ROCm 7, else the wheels in .venv), so `--build` can compile.
+            root, dirs = rocm_root(archs)
+            libs = [str(Path(d).parent) for d in dirs[1:]]
+            bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
+                           root / "amdgcn" / "bitcode")
+            os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
+                               "HIP_PATH": str(root)})
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([str(d) for d in dirs] + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+            os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+            defs += [f"-DCMAKE_HIP_ARCHITECTURES={';'.join(archs)}",
+                     f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                     "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                     f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
+                     *hip_host_compiler_defs(root)]
+            lib_dirs = [str(d) for d in dirs]
+        return forward_slash_defs(defs), lib_dirs
+    if sys.platform == "darwin":
+        return ["-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_METAL=ON"], []
+    return (["-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF",
+             *shape_engine_cuda_defs(gpu, cuda_tk, yes)], [])
+
+
+def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False, *, sycl: bool = False) -> Path | None:
+    """Compile a shape engine locally when `--build` is passed (#6588).
+
+    `hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling` and `ling32` -> `strata-ling32` come from `engine/`.
+    `glimmer` -> `strata-glimmer` comes from `engine/src/glimmer` (see glimmer_local_defs).
+    Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported.
+    """
+    from strata_control import shape_engine
+    if not shape_builds_locally(shape):
         return None
     src = engine_src()
-    if not (src / "CMakeLists.txt").is_file():
-        fail(f"cannot compile {shape} locally: engine source not found at {src}")
+    configure_src = src / "src" / "glimmer" if shape == shape_engine.GLIMMER_SHAPE else src
+    if not (configure_src / "CMakeLists.txt").is_file():
+        fail(f"cannot compile {shape} locally: engine source not found at {configure_src}")
     exe_name = shape_engine.exe_name(shape)
     out_dir = home() / f"engine-{shape}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -11578,9 +11630,10 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     if not cmake:
         fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build to download a prebuilt engine")
     ninja = shutil.which("ninja")
-    cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
+    cfg_cmd = [cmake, "-S", str(configure_src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
+    lib_dirs: list = []
     if shape == shape_engine.HY4_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -11592,6 +11645,10 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
         target = "strata-ling32"
+    elif shape == shape_engine.GLIMMER_SHAPE:
+        defs, lib_dirs = glimmer_local_defs(gpu, hip, cuda_tk, yes, sycl)
+        cfg_cmd += defs
+        target = "strata-glimmer"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -11607,7 +11664,8 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     built = None
     for cand in (build_dir / exe_name, build_dir / "Release" / exe_name,
                  build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name,
-                 build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name):
+                 build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name,
+                 build_dir / "glimmer" / exe_name, build_dir / "glimmer" / "Release" / exe_name):
         if cand.is_file():
             built = cand
             break
@@ -11617,8 +11675,17 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     shutil.copy2(built, dst)
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
-    meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
-            "source": "local", "shape": shape, "entrypoint": exe_name}
+    if sycl and shape == shape_engine.GLIMMER_SHAPE:
+        backend = "sycl"
+    elif hip:
+        backend = "hip"
+    elif sys.platform == "darwin":
+        backend = "metal"
+    else:
+        backend = "cuda"
+    meta = {"version": "local", "backend": backend, "source": "local", "shape": shape, "entrypoint": exe_name}
+    if lib_dirs:
+        meta["lib_dirs"] = lib_dirs
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
@@ -11626,18 +11693,22 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4`, `strata-inkling`, `strata-ling32`
+    or `strata-glimmer` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
-            eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
+        if shape_builds_locally(shape):
+            eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False),
+                                     sycl=getattr(a, "backend", None) == "sycl")
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
                 SHAPE_ENGINE["local_exe"] = str(exe_path)
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-                lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
+                lib_dirs = list(meta.get("lib_dirs") or [])
+                if not lib_dirs and not hip and getattr(a, "backend", None) != "sycl" and sys.platform != "darwin":
+                    lib_dirs = cuda_lib_dirs(cuda_tk)
                 return llama, eng, meta, lib_dirs, gpu, "none"
     backend = "metal" if sys.platform == "darwin" else "sycl" if getattr(a, "backend", None) == "sycl" else "hip" if hip else "cuda"
     found = shape_engine_fetch(a, backend=backend)
